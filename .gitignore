@@ -1,0 +1,10 @@
+# Downloaded font binaries & fetch state
+/fonts/*
+!/fonts/.gitkeep
+
+# Build / packaging outputs and caches
+/dist/
+/release-assets/
+*.tmp
+.DS_Store
+Thumbs.db

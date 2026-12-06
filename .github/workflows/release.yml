@@ -1,0 +1,161 @@
+name: Release Fonts
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fonts-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Validate catalog.json schema
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const catalog = JSON.parse(fs.readFileSync("catalog.json", "utf8"));
+            if (!Array.isArray(catalog) || catalog.length === 0) throw new Error("catalog.json must be a non-empty array");
+            const ids = new Set();
+            for (const entry of catalog) {
+              if (!entry.id || !entry.name || !entry.family || !entry.dir || !Array.isArray(entry.files) || entry.files.length === 0) {
+                throw new Error("Invalid font catalog entry: " + JSON.stringify(entry));
+              }
+              if (ids.has(entry.id)) throw new Error("Duplicate font id: " + entry.id);
+              ids.add(entry.id);
+            }
+            console.log("Validated " + catalog.length + " font catalog entries.");
+          '
+      - name: Test CNB font publishers
+        run: node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
+
+  package:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lookup packaged fonts cache
+        id: lookup-packaged-fonts
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/font-cache
+          key: v1-packaged-fonts-${{ hashFiles('catalog.json', 'scripts/fetch-fonts.ps1', 'scripts/package-fonts.ps1') }}
+          lookup-only: true
+      - name: Restore packaged fonts cache
+        id: restore-packaged-fonts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/font-cache
+          key: v1-packaged-fonts-${{ hashFiles('catalog.json', 'scripts/fetch-fonts.ps1', 'scripts/package-fonts.ps1') }}
+          restore-keys: |
+            v1-packaged-fonts-
+      - name: Cache raw fonts
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true') && steps.restore-packaged-fonts.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            fonts/*
+            !fonts/.gitkeep
+          key: v1-raw-fonts-${{ hashFiles('catalog.json', 'scripts/fetch-fonts.ps1') }}
+          restore-keys: |
+            v1-raw-fonts-
+      - name: Fetch upstream fonts if needed
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          if ('${{ steps.restore-packaged-fonts.outputs.cache-hit }}' -eq 'true') {
+            .\scripts\package-fonts.ps1 -CacheDirectory "$env:GITHUB_WORKSPACE\dist\font-cache" -VerifyCacheOnly
+            $cacheOk = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
+            if ($cacheOk) {
+              Write-Host 'All packaged font archives verified in cache; skipping raw font fetch.'
+              exit 0
+            }
+            Write-Host '::warning::Packaged font cache verification failed; falling back to fetch-fonts.ps1.'
+          }
+          .\scripts\fetch-fonts.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package font archives and cloud catalog
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $tagArg = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME } else { 'v0.0.0-ci' }
+          .\scripts\package-fonts.ps1 -OutputDirectory "$env:GITHUB_WORKSPACE\dist\release" -CacheDirectory "$env:GITHUB_WORKSPACE\dist\font-cache" -Tag $tagArg -AllowCacheWithoutSource -RequireAll
+      - name: Save packaged fonts cache
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true') && steps.restore-packaged-fonts.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dist/font-cache
+          key: v1-packaged-fonts-${{ hashFiles('catalog.json', 'scripts/fetch-fonts.ps1', 'scripts/package-fonts.ps1') }}
+      - name: Upload font release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: fonts-release-assets
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish-github:
+    needs: [validate, package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download font release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: fonts-release-assets
+          path: release-assets
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: Glide-Dock Fonts ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+
+  publish-cnb:
+    needs: [validate, package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Download font release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: fonts-release-assets
+          path: release-assets
+      - name: Publish CNB Release
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPOSITORY: ${{ vars.CNB_REPOSITORY || 'won114514/fonts' }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node scripts/publish-cnb.mjs --tag "$RELEASE_TAG" --assets release-assets --publication release
