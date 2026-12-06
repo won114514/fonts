@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { mirrorGithubRelease } from '../mirror-github-release.mjs';
 
-const tag = 'v1.0.0';
+const tag = 'latest';
 const repository = 'example/fonts';
 const token = 'temp-cnb-token';
 const commit = 'a'.repeat(40);
@@ -69,14 +69,25 @@ async function fixture(t, options = {}) {
   return { config, files, getPublication: () => publication, gitCalls };
 }
 
-test('mirrors verified catalog.json and font archives to CNB', async t => {
+test('mirrors verified rolling catalog.json and font archives to CNB', async t => {
   const f = await fixture(t);
   await mirrorGithubRelease(f.config);
   const pub = f.getPublication();
   assert.equal(pub.syncSource, false);
+  assert.equal(pub.tag, 'latest');
+  assert.deepEqual(
+    f.gitCalls[0],
+    ['fetch', '--force', 'https://github.com/example/fonts.git', 'refs/tags/latest:refs/tags/latest'],
+  );
   for (const [name, bytes] of f.files) {
     assert.deepEqual(await readFile(path.join(pub.assetsDirectory, name)), bytes);
   }
+});
+
+test('rejects non-latest version tags', async t => {
+  const f = await fixture(t);
+  await assert.rejects(mirrorGithubRelease({ ...f.config, tag: 'v1.0.0' }), /single rolling "latest"/);
+  assert.equal(f.getPublication(), undefined);
 });
 
 test('rejects mismatched catalog.json checksum', async t => {

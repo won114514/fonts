@@ -1,24 +1,24 @@
 # Glide-Dock Fonts
 
-Standalone optional **SIL Open Font License 1.1** font distribution repository for [Glide-Dock](https://github.com/won114514/Glide-Dock), dual-published to **GitHub Releases** and **CNB Releases** (`https://cnb.cool/won114514/fonts`).
+Standalone optional **SIL Open Font License 1.1** font distribution repository for [Glide-Dock](https://github.com/won114514/Glide-Dock), maintaining a single rolling `latest` Release on both **GitHub Releases** and **CNB Releases** (`https://cnb.cool/won114514/fonts`).
 
 ## Repository Layout
 
 - `catalog.json`: Source font catalog defining the 19 SIL OFL 1.1 Chinese & English typefaces.
-- `scripts/fetch-fonts.ps1`: Downloads and verifies upstream font files and `LICENSE.txt` into `fonts/<dir>/` with source fingerprint tracking (`fonts/fetch-state.json`).
-- `scripts/package-fonts.ps1`: Compresses each font pack into `Glide-Dock-font-<id>.zip` (parallel RunspacePool + cross-build cache) and generates:
-  - Enriched release `catalog.json` (schema `version: 2`, including `tag`, `generated_at`, `archive`, `archive_bytes`, `sha256`)
+- `scripts/fetch-fonts.ps1`: Freshly downloads upstream font files and `LICENSE.txt` into `fonts/<dir>/` without using stale local caches.
+- `scripts/package-fonts.ps1`: Compresses each font pack into `Glide-Dock-font-<id>.zip` (parallel RunspacePool, no cross-build cache) and generates:
+  - Enriched release `catalog.json` (schema `version: 2`, including `tag: "latest"`, `generated_at`, `archive`, `archive_bytes`, `sha256`)
   - `catalog.json.sha256`
   - Backwards-compatible `Glide-Dock-fonts-manifest.json` (`version: 1`)
-- `scripts/publish-cnb.mjs` & `scripts/mirror-github-release.mjs`: Verified dual-release publisher and GitHub-to-CNB mirror recovery tool.
-- `.github/workflows/release.yml` & `.github/workflows/publish-cnb.yml`: Automated packaging & dual-platform release workflows.
+- `scripts/publish-cnb.mjs` & `scripts/mirror-github-release.mjs`: Single-release (`latest`) publisher and GitHub-to-CNB mirror recovery tool that overwrites updated files, prunes stale assets, and deletes any older releases.
+- `.github/workflows/release.yml` & `.github/workflows/publish-cnb.yml`: Automated workflows triggered on push to `main` or manual `workflow_dispatch` (no multi-version tags or CI cache).
 
 ## Release Asset Schema (`catalog.json` v2)
 
 ```json
 {
   "version": 2,
-  "tag": "v1.0.0",
+  "tag": "latest",
   "generated_at": "2026-12-06T01:30:00Z",
   "fonts": [
     {
@@ -41,11 +41,11 @@ Standalone optional **SIL Open Font License 1.1** font distribution repository f
 ## Local Usage
 
 ```powershell
-# Fetch upstream fonts into fonts/
+# Freshly fetch upstream fonts into fonts/
 .\scripts\fetch-fonts.ps1
 
 # Package all font zips and generate release catalog.json + manifest
-.\scripts\package-fonts.ps1 -OutputDirectory .\dist\release -Tag v1.0.0
+.\scripts\package-fonts.ps1 -OutputDirectory .\dist\release -Tag latest -RequireAll
 
 # Run release script unit tests
 node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
@@ -53,7 +53,7 @@ node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-relea
 
 ## CI Secret Configuration
 
-Before pushing a release tag (e.g., `v1.0.0`), configure `CNB_TOKEN` (with repo read/write and `repo-release:rw` permissions) in GitHub repository **Settings -> Secrets and variables -> Actions**.
+Configure `CNB_TOKEN` (with repo read/write and `repo-release:rw` permissions) in GitHub repository **Settings -> Secrets and variables -> Actions**. Any push to `main` (or manual **Actions -> Release Fonts -> Run workflow**) freshly rebuilds all font archives and updates the single rolling `latest` Release on both GitHub and CNB.
 
 ## Licenses
 

@@ -7,20 +7,21 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { publishCnb } from './publish-cnb.mjs';
 
+const ROLLING_TAG = 'latest';
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
 export async function mirrorGithubRelease({
-  tag, repository = 'won114514/fonts', githubRepository = 'won114514/fonts', token, githubToken, cwd = process.cwd(),
-  fetchImpl = fetch, runGit = args => git(args, cwd), publish = publishCnb,
+  tag = ROLLING_TAG, repository = 'won114514/fonts', githubRepository = 'won114514/fonts', token, githubToken,
+  cwd = process.cwd(), fetchImpl = fetch, runGit = args => git(args, cwd), publish = publishCnb,
   sleep = pause, attempts = 40, log = console.log, temporaryRoot = os.tmpdir(), publication = 'auto',
 }) {
   if (!token) throw new Error('CNB_TOKEN is required to mirror release files.');
   if (!['auto', 'release', 'commit'].includes(publication)) throw new Error('CNB publication must be auto, release, or commit.');
   if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(repository ?? '')) throw new Error('Invalid CNB repository.');
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepository)) throw new Error('Invalid GitHub repository.');
-  if (!/^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(tag ?? '')) throw new Error('Invalid version tag.');
+  if (tag !== ROLLING_TAG) throw new Error('Fonts repository mirrors only the single rolling "' + ROLLING_TAG + '" release.');
 
   async function request(route, allowMissing = false) {
     const response = await fetchImpl('https://api.github.com/repos/' + githubRepository + route, {
@@ -36,25 +37,25 @@ export async function mirrorGithubRelease({
   let release;
   const requiredNames = ['catalog.json', 'catalog.json.sha256', 'Glide-Dock-fonts-manifest.json'];
   for (let attempt = 0; attempt < attempts; attempt++) {
-    release = await request('/releases/tags/' + encodeURIComponent(tag), true);
+    release = await request('/releases/tags/' + ROLLING_TAG, true);
     if (release && !release.draft && requiredNames.every(name => release.assets?.some(asset => asset.name === name))) break;
     release = null;
     if (attempt + 1 < attempts) {
-      log('Waiting for GitHub font release assets for ' + tag + '...');
+      log('Waiting for GitHub rolling font release assets...');
       await sleep(30000);
     }
   }
-  if (!release || release.tag_name !== tag) throw new Error('GitHub release assets are not ready for ' + tag + '.');
+  if (!release || release.tag_name !== ROLLING_TAG) throw new Error('GitHub rolling release assets are not ready.');
 
-  let remoteObject = (await request('/git/ref/tags/' + encodeURIComponent(tag))).object;
+  let remoteObject = (await request('/git/ref/tags/' + ROLLING_TAG)).object;
   for (let depth = 0; remoteObject?.type === 'tag' && depth < 4; depth++) {
     remoteObject = (await request('/git/tags/' + remoteObject.sha)).object;
   }
   if (remoteObject?.type !== 'commit' || !/^[a-f0-9]{40}$/.test(remoteObject.sha)) throw new Error('GitHub tag did not resolve to a commit.');
 
-  runGit(['fetch', 'https://cnb.cool/' + repository + '.git', 'refs/tags/' + tag + ':refs/tags/' + tag]);
-  const commit = runGit(['rev-parse', 'refs/tags/' + tag + '^{commit}']);
-  if (commit !== remoteObject.sha) throw new Error('GitHub and CNB version tags point to different commits.');
+  runGit(['fetch', '--force', 'https://github.com/' + githubRepository + '.git', 'refs/tags/' + ROLLING_TAG + ':refs/tags/' + ROLLING_TAG]);
+  const commit = runGit(['rev-parse', 'refs/tags/' + ROLLING_TAG + '^{commit}']);
+  if (commit !== remoteObject.sha) throw new Error('Fetched GitHub tag commit differs from GitHub API.');
 
   const scratch = await mkdtemp(path.join(temporaryRoot, 'glide-fonts-mirror-'));
   const assetsDirectory = path.join(scratch, 'assets');
@@ -65,7 +66,7 @@ export async function mirrorGithubRelease({
     const asset = release.assets.find(asset => asset.name === name);
     if (!asset) throw new Error('GitHub release is missing expected asset: ' + name);
     const url = new URL(asset.browser_download_url);
-    if (url.origin !== 'https://github.com' || url.pathname !== '/' + githubRepository + '/releases/download/' + tag + '/' + name) {
+    if (url.origin !== 'https://github.com' || url.pathname !== '/' + githubRepository + '/releases/download/' + ROLLING_TAG + '/' + name) {
       throw new Error('GitHub returned an unexpected download URL for: ' + name);
     }
     const response = await fetchImpl(url.href, { signal: AbortSignal.timeout(180000) });
@@ -103,16 +104,13 @@ export async function mirrorGithubRelease({
   const sourceDirectory = path.join(scratch, 'source');
   runGit(['worktree', 'add', '--detach', sourceDirectory, commit]);
   log('Verified GitHub font catalog SHA-256: ' + hash(files.get('catalog.json')));
-  return publish({ repository, tag, token, cwd: sourceDirectory, assetsDirectory, syncSource: false, publication, fetchImpl, log });
+  return publish({ repository, tag: ROLLING_TAG, token, cwd: sourceDirectory, assetsDirectory, syncSource: false, publication, fetchImpl, log });
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { tag: { type: 'string' }, publication: { type: 'string', default: 'auto' } } });
-  let tag = values.tag;
-  if (!tag && process.env.CNB_IS_TAG === 'true') tag = process.env.CNB_BRANCH;
-  if (!tag) throw new Error('--tag is required (for example v1.0.0).');
+  const { values } = parseArgs({ options: { tag: { type: 'string', default: ROLLING_TAG }, publication: { type: 'string', default: 'auto' } } });
   await mirrorGithubRelease({
-    tag,
+    tag: values.tag || ROLLING_TAG,
     repository: process.env.CNB_REPO_SLUG ?? process.env.CNB_REPOSITORY ?? 'won114514/fonts',
     githubRepository: process.env.GITHUB_REPOSITORY ?? 'won114514/fonts',
     token: process.env.CNB_TOKEN,
