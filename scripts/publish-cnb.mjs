@@ -19,12 +19,12 @@ function git(args, token, cwd) {
 }
 
 export async function publishCnb({
-  repository = 'won114514/fonts', tag = ROLLING_TAG, assetsDirectory, notesFile, token, branch = 'main',
+  repository = 'won114514/fonts', tag = ROLLING_TAG, assetsDirectory, token, branch = 'main',
   cwd = process.cwd(), fetchImpl = fetch, runGit = args => git(args, token, cwd),
   log = console.log, syncSource = true, publication = 'auto',
 }) {
   if (!token) throw new Error('CNB_TOKEN is required; configure it as a repository Actions secret.');
-  if (!['auto', 'release', 'commit'].includes(publication)) throw new Error('CNB publication must be auto, release, or commit.');
+  if (!['auto', 'release'].includes(publication)) throw new Error('CNB publication must be auto or release.');
   if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(repository ?? '')) throw new Error('CNB repository must be an organization/repository path.');
   if (tag !== ROLLING_TAG) throw new Error('Fonts repository maintains only a single rolling "' + ROLLING_TAG + '" release.');
   if (!/^[A-Za-z0-9_.\/-]+$/.test(branch) || branch.includes('..')) throw new Error('Invalid release branch.');
@@ -85,15 +85,9 @@ export async function publishCnb({
   const commit = runGit(['rev-parse', 'HEAD']);
   runGit(['diff', '--quiet', 'HEAD']);
 
-  let notes;
-  if (notesFile) {
-    notes = await readFile(path.resolve(cwd, notesFile), 'utf8');
-  } else {
-    const totalMb = (totalArchiveBytes / (1024 * 1024)).toFixed(1);
-    const updatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-    notes = `# Glide-Dock Fonts\n\n- Included font packs: **${catalog.fonts.length}** (SIL Open Font License 1.1)\n- Total archive size: **${totalMb} MB**\n- Updated at: \`${updatedAt}\` (\`${commit.slice(0, 7)}\`)\n- Release catalog: \`catalog.json\` (schema v2) & \`catalog.json.sha256\`\n`;
-  }
-  if (!notes.trim()) throw new Error('Release notes must not be empty.');
+  const totalMb = (totalArchiveBytes / (1024 * 1024)).toFixed(1);
+  const updatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const notes = `# Glide-Dock Fonts\n\n- Included font packs: **${catalog.fonts.length}** (SIL Open Font License 1.1)\n- Total archive size: **${totalMb} MB**\n- Updated at: \`${updatedAt}\` (\`${commit.slice(0, 7)}\`)\n- Release catalog: \`catalog.json\` (schema v2) & \`catalog.json.sha256\`\n`;
 
   const repoPath = '/' + repository.split('/').map(encodeURIComponent).join('/');
   function safeMessage(value) { return String(value).replaceAll(token, '[redacted]').replace(/https?:\/\/\S+/g, '[URL]'); }
@@ -140,7 +134,7 @@ export async function publishCnb({
     }
   }
 
-  async function uploadFiles(assetRoot, existingAssets, commitAssets = false) {
+  async function uploadFiles(assetRoot, existingAssets) {
     for (const file of files) {
       const existing = existingAssets?.find(asset => asset.name === file.name);
       const localHash = sha256(file.bytes);
@@ -153,7 +147,7 @@ export async function publishCnb({
         continue;
       }
       const upload = await request(assetRoot + '/asset-upload-url', { method: 'POST', body: {
-        asset_name: file.name, size: file.bytes.length, ttl: 0, ...(commitAssets ? {} : { overwrite: true }),
+        asset_name: file.name, size: file.bytes.length, ttl: 0, overwrite: true,
       } });
       let uploadUrl, verifyUrl;
       try { uploadUrl = new URL(upload.upload_url); verifyUrl = new URL(upload.verify_url, apiOrigin); }
@@ -170,75 +164,56 @@ export async function publishCnb({
         });
       } catch { throw new Error('CNB asset upload could not complete: ' + file.name); }
       if (!uploaded.ok) throw new Error('CNB asset upload failed (HTTP ' + uploaded.status + '): ' + file.name);
-      if (commitAssets) verifyUrl.searchParams.set('ttl', '0');
       await request(verifyUrl.pathname + verifyUrl.search, { method: 'POST' });
       log((existing ? 'Updated and confirmed: ' : 'Uploaded and confirmed: ') + file.name);
     }
   }
 
-  async function publishCommitAssets() {
-    const assetRoot = repoPath + '/-/git/commit-assets/' + encodeURIComponent(commit);
-    const listAssets = async () => (await request(assetRoot)).map(asset => ({ ...asset, size: asset.size_in_byte ?? asset.size }));
-    await uploadFiles(assetRoot, await listAssets(), true);
-    const assets = await listAssets();
-    verifyAssets(assets);
-    const url = 'https://cnb.cool/' + repository + '/-/commit/' + commit + '?tab=attachments';
-    log('CNB font files published as permanent commit attachments: ' + url);
-    return { url, tag: ROLLING_TAG, commit, sha256: catalogHash, publication: 'commit', assets };
-  }
-
-  if (publication === 'commit') return publishCommitAssets();
-  try {
-    let release = await request(repoPath + '/-/releases/tags/' + encodeURIComponent(ROLLING_TAG), { allowMissing: true });
-    if (!release) {
-      release = await request(repoPath + '/-/releases', { method: 'POST', body: {
-        tag_name: ROLLING_TAG, target_commitish: commit, name: 'Glide-Dock Fonts', body: notes,
-        draft: true, prerelease: false, make_latest: 'false',
-      } });
-    }
-    if (!release?.id || release.tag_name !== ROLLING_TAG) throw new Error('CNB returned an unexpected release identity.');
-    const releasePath = repoPath + '/-/releases/' + encodeURIComponent(release.id);
-    await uploadFiles(releasePath, release.assets);
-    release = await request(releasePath);
-
-    // Prune stale assets whose font entries were removed from catalog.json.
-    const expectedNames = new Set(files.map(file => file.name));
-    let pruned = false;
-    for (const asset of release.assets ?? []) {
-      if (!expectedNames.has(asset.name) && asset.id) {
-        await request(releasePath + '/assets/' + encodeURIComponent(asset.id), { method: 'DELETE' });
-        log('Removed stale asset: ' + asset.name);
-        pruned = true;
-      }
-    }
-    if (pruned) {
-      release = await request(releasePath);
-    }
-
-    verifyAssets(release.assets);
-    release = await request(releasePath, { method: 'PATCH', body: {
-      name: 'Glide-Dock Fonts', body: notes, draft: false, prerelease: false, make_latest: 'true',
+  let release = await request(repoPath + '/-/releases/tags/' + encodeURIComponent(ROLLING_TAG), { allowMissing: true });
+  if (!release) {
+    release = await request(repoPath + '/-/releases', { method: 'POST', body: {
+      tag_name: ROLLING_TAG, target_commitish: commit, name: 'Glide-Dock Fonts', body: notes,
+      draft: true, prerelease: false, make_latest: 'false',
     } });
-    if (release?.draft) throw new Error('CNB release is still a draft.');
-
-    // Enforce a single rolling release by removing any older releases.
-    const listed = await request(repoPath + '/-/releases?page=1&page_size=100');
-    const allReleases = Array.isArray(listed) ? listed : (Array.isArray(listed?.releases) ? listed.releases : []);
-    for (const other of allReleases) {
-      if (other?.id && other.id !== release.id) {
-        await request(repoPath + '/-/releases/' + encodeURIComponent(other.id), { method: 'DELETE' });
-        log('Removed old CNB release: ' + (other.tag_name ?? other.id));
-      }
-    }
-
-    const url = 'https://cnb.cool/' + repository + '/-/releases/tag/' + encodeURIComponent(ROLLING_TAG);
-    log('CNB rolling release updated: ' + url);
-    return { url, tag: ROLLING_TAG, commit, sha256: catalogHash, publication: 'release' };
-  } catch (error) {
-    if (publication !== 'auto' || error.httpStatus !== 403 || !error.message.includes('repo-release:rw')) throw error;
-    log('CNB credential has no Release write permission; publishing permanent commit attachments.');
-    return publishCommitAssets();
   }
+  if (!release?.id || release.tag_name !== ROLLING_TAG) throw new Error('CNB returned an unexpected release identity.');
+  const releasePath = repoPath + '/-/releases/' + encodeURIComponent(release.id);
+  await uploadFiles(releasePath, release.assets);
+  release = await request(releasePath);
+
+  // Prune stale assets whose font entries were removed from catalog.json.
+  const expectedNames = new Set(files.map(file => file.name));
+  let pruned = false;
+  for (const asset of release.assets ?? []) {
+    if (!expectedNames.has(asset.name) && asset.id) {
+      await request(releasePath + '/assets/' + encodeURIComponent(asset.id), { method: 'DELETE' });
+      log('Removed stale asset: ' + asset.name);
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    release = await request(releasePath);
+  }
+
+  verifyAssets(release.assets);
+  release = await request(releasePath, { method: 'PATCH', body: {
+    name: 'Glide-Dock Fonts', body: notes, draft: false, prerelease: false, make_latest: 'true',
+  } });
+  if (release?.draft) throw new Error('CNB release is still a draft.');
+
+  // Enforce a single rolling release by removing any older releases.
+  const listed = await request(repoPath + '/-/releases?page=1&page_size=100');
+  const allReleases = Array.isArray(listed) ? listed : (Array.isArray(listed?.releases) ? listed.releases : []);
+  for (const other of allReleases) {
+    if (other?.id && other.id !== release.id) {
+      await request(repoPath + '/-/releases/' + encodeURIComponent(other.id), { method: 'DELETE' });
+      log('Removed old CNB release: ' + (other.tag_name ?? other.id));
+    }
+  }
+
+  const url = 'https://cnb.cool/' + repository + '/-/releases/tag/' + encodeURIComponent(ROLLING_TAG);
+  log('CNB rolling release updated: ' + url);
+  return { url, tag: ROLLING_TAG, commit, sha256: catalogHash, publication: 'release' };
 }
 
 async function main() {
@@ -246,14 +221,13 @@ async function main() {
     repository: { type: 'string', default: process.env.CNB_REPOSITORY || 'won114514/fonts' },
     tag: { type: 'string', default: ROLLING_TAG },
     assets: { type: 'string', default: 'release-assets' },
-    notes: { type: 'string' },
     branch: { type: 'string', default: 'main' },
     publication: { type: 'string', default: 'auto' },
   } });
   try {
     await publishCnb({
       repository: values.repository, tag: values.tag || ROLLING_TAG, assetsDirectory: values.assets,
-      notesFile: values.notes, branch: values.branch, publication: values.publication,
+      branch: values.branch, publication: values.publication,
       token: process.env.CNB_TOKEN,
     });
   } catch (error) {

@@ -157,11 +157,6 @@ function Invoke-DownloadFile([string]$Url, [string]$OutPath) {
 $catalogRaw = Get-Content -LiteralPath $catalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $catalog = if ($catalogRaw -is [System.Array]) { $catalogRaw } else { @($catalogRaw) }
 
-$staleState = Join-Path $fontsRoot 'fetch-state.json'
-if (Test-Path -LiteralPath $staleState) {
-    Remove-Item -LiteralPath $staleState -Force -ErrorAction SilentlyContinue
-}
-
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("glide-fetch-fonts-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
